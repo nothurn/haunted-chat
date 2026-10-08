@@ -29,16 +29,12 @@ import org.slf4j.Logger;
 
 @EventBusSubscriber(modid = "horrorchatmessages")
 public final class HorrorChatMessagesEvents {
-   private static final int DEBUG_COMMAND_PERMISSION_LEVEL = 0;
+   private static final int DEBUG_COMMAND_PERMISSION_LEVEL = 2;
    private static final Logger LOGGER = LogUtils.getLogger();
    private static final boolean HAUNTEDCORE_LOADED = ModList.get().isLoaded("hauntedcore");
    private static final Map<UUID, Long> NEXT_PLAYER_GAME_TIME = new HashMap<>();
    private static Long nextBroadcastGameTime;
-   private static boolean presenceActiveLastTick = false;
-   private static boolean whisperSentThisWindow = false;
-   private static long whisperEligibleGameTime = -1L;
-   private static long whisperWindowStartGameTime = -1L;
-   private static int whisperRolledDelayTicks = -1;
+   private static final Map<UUID, WhisperWindow> WHISPER_WINDOWS = new HashMap<>();
 
    private HorrorChatMessagesEvents() {
    }
@@ -54,7 +50,7 @@ public final class HorrorChatMessagesEvents {
 
          if ((Boolean)HorrorChatMessagesConfig.ENABLED.get()) {
             if (HAUNTEDCORE_LOADED && level.dimension() == Level.OVERWORLD) {
-               tickWhisper(level);
+               tickWhispers(level);
             }
 
             if ((Boolean)HorrorChatMessagesConfig.BROADCAST_TO_ALL.get()) {
@@ -82,6 +78,8 @@ public final class HorrorChatMessagesEvents {
       NEXT_PLAYER_GAME_TIME.remove(event.getEntity().getUUID());
       if (event.getEntity() instanceof ServerPlayer player) {
          HorrorChatMessagesSituations.onPlayerLoggedOut(player);
+         WHISPER_WINDOWS.remove(player.getUUID());
+         if (HAUNTEDCORE_LOADED) HorrorChatMessagesPresenceBridge.clear(player);
       }
    }
 
@@ -92,7 +90,7 @@ public final class HorrorChatMessagesEvents {
 
    private static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
       dispatcher.register(
-         (LiteralArgumentBuilder)((LiteralArgumentBuilder)Commands.literal("horrorchatmessages").requires(source -> source.hasPermission(0)))
+         (LiteralArgumentBuilder)((LiteralArgumentBuilder)Commands.literal("horrorchatmessages").requires(source -> source.hasPermission(DEBUG_COMMAND_PERMISSION_LEVEL)))
             .then(
                ((LiteralArgumentBuilder)Commands.literal("trigger").executes(context -> triggerNow((CommandSourceStack)context.getSource())))
                   .then(Commands.literal("whisper").executes(context -> triggerWhisperNow((CommandSourceStack)context.getSource())))
@@ -106,11 +104,6 @@ public final class HorrorChatMessagesEvents {
          return 0;
       }
 
-      if (!HorrorChatMessagesPresenceBridge.isPresent()) {
-         LOGGER.info("[horrorchatmessages debug] No hauntedcore presence window is active - trigger one first (e.g. /phantomjoin trigger).");
-         return 0;
-      }
-
       MinecraftServer server = source.getServer();
 
       ServerPlayer executor;
@@ -121,19 +114,25 @@ public final class HorrorChatMessagesEvents {
       }
 
       List<ServerPlayer> players = server.getPlayerList().getPlayers();
-      ServerPlayer target = executor != null ? executor : (players.isEmpty() ? null : players.get(0));
+      ServerPlayer target = executor != null
+         ? executor
+         : players.stream().filter(HorrorChatMessagesPresenceBridge::isPresent).findFirst().orElse(null);
       if (target == null) {
-         LOGGER.info("[horrorchatmessages debug] No online player to whisper to.");
+         LOGGER.info("[horrorchatmessages debug] No online player has an active Phantom Join presence.");
+         return 0;
+      } else if (!HorrorChatMessagesPresenceBridge.isPresent(target)) {
+         LOGGER.info("[horrorchatmessages debug] The selected player has no active Phantom Join presence.");
          return 0;
       } else {
-         String fakeName = HorrorChatMessagesPresenceBridge.getFakeName();
+         String fakeName = HorrorChatMessagesPresenceBridge.getFakeName(target);
          if (fakeName == null) {
             LOGGER.info("[horrorchatmessages debug] Presence is active but no fake name is available yet - try again.");
             return 0;
          } else {
             sendWhisperMessage(target, fakeName, server.overworld().getRandom());
-            whisperSentThisWindow = true;
-            HorrorChatMessagesPresenceBridge.reportEvent();
+            WhisperWindow window = WHISPER_WINDOWS.get(target.getUUID());
+            if (window != null) window.sent = true;
+            HorrorChatMessagesPresenceBridge.reportEvent(target.serverLevel().getGameTime());
             LOGGER.info(
                "[horrorchatmessages debug] Sent {} a whisper as {} (bypassing the once-per-window/quiet-period/delay gates).",
                target.getGameProfile().getName(),
@@ -194,7 +193,7 @@ public final class HorrorChatMessagesEvents {
    private static void scheduleNextBroadcast(long gameTime, RandomSource random) {
       int min = (Integer)HorrorChatMessagesConfig.MIN_INTERVAL_TICKS.get();
       int max = Math.max(min, (Integer)HorrorChatMessagesConfig.MAX_INTERVAL_TICKS.get());
-      int delay = min + random.nextInt(max - min + 1);
+      int delay = randomInclusive(random, min, max);
       nextBroadcastGameTime = gameTime + delay;
    }
 
@@ -212,7 +211,7 @@ public final class HorrorChatMessagesEvents {
    private static void scheduleNextPlayer(UUID id, long gameTime, RandomSource random) {
       int min = (Integer)HorrorChatMessagesConfig.MIN_INTERVAL_TICKS.get();
       int max = Math.max(min, (Integer)HorrorChatMessagesConfig.MAX_INTERVAL_TICKS.get());
-      int delay = min + random.nextInt(max - min + 1);
+      int delay = randomInclusive(random, min, max);
       NEXT_PLAYER_GAME_TIME.put(id, gameTime + delay);
    }
 
@@ -229,44 +228,31 @@ public final class HorrorChatMessagesEvents {
       }
 
       String line = HorrorChatMessagesLines.selectLine(random, matched);
-      Component message = HorrorChatMessagesLines.resolve(line, name);
-      server.getPlayerList().broadcastSystemMessage(message, false);
+      Component resolved = HorrorChatMessagesLines.resolve(line, name);
+      for (ServerPlayer player : players) {
+         player.sendSystemMessage(withActivePresenceSender(player, resolved));
+      }
    }
 
-   private static void tickWhisper(ServerLevel level) {
-      boolean presentNow = HorrorChatMessagesPresenceBridge.isPresent();
-      if (presentNow && !presenceActiveLastTick) {
-         whisperSentThisWindow = false;
-         whisperWindowStartGameTime = level.getGameTime();
-         whisperRolledDelayTicks = randomWhisperDelayTicks(level.getRandom());
-         whisperEligibleGameTime = whisperWindowStartGameTime + whisperRolledDelayTicks;
-         LOGGER.debug(
-            "[horrorchatmessages] presence window began at gameTime {} - whisper rolled a {}-tick delay (eligible at gameTime {}).",
-            new Object[]{whisperWindowStartGameTime, whisperRolledDelayTicks, whisperEligibleGameTime}
-         );
-      }
+   private static void tickWhispers(ServerLevel level) {
+      long gameTime = level.getGameTime();
+      for (ServerPlayer player : level.players()) {
+         UUID playerId = player.getUUID();
+         if (!HorrorChatMessagesPresenceBridge.isPresent(player)) {
+            WHISPER_WINDOWS.remove(playerId);
+            continue;
+         }
 
-      presenceActiveLastTick = presentNow;
-      if (presentNow && !whisperSentThisWindow) {
-         if (level.getGameTime() >= whisperEligibleGameTime) {
-            if (HorrorChatMessagesPresenceBridge.isQuietPeriodOver()) {
-               List<ServerPlayer> players = level.getServer().getPlayerList().getPlayers();
-               if (!players.isEmpty()) {
-                  String fakeName = HorrorChatMessagesPresenceBridge.getFakeName();
-                  if (fakeName != null) {
-                     RandomSource random = level.getRandom();
-                     ServerPlayer target = players.get(random.nextInt(players.size()));
-                     long elapsedTicks = level.getGameTime() - whisperWindowStartGameTime;
-                     LOGGER.debug(
-                        "[horrorchatmessages] whisper sending now: {} ticks elapsed since window start (rolled delay was {} ticks).",
-                        elapsedTicks,
-                        whisperRolledDelayTicks
-                     );
-                     sendWhisperMessage(target, fakeName, random);
-                     whisperSentThisWindow = true;
-                     HorrorChatMessagesPresenceBridge.reportEvent();
-                  }
-               }
+         WhisperWindow window = WHISPER_WINDOWS.computeIfAbsent(playerId, ignored -> {
+            int delay = randomWhisperDelayTicks(player.getRandom());
+            return new WhisperWindow(gameTime, gameTime + delay, delay);
+         });
+         if (!window.sent && gameTime >= window.eligibleGameTime && HorrorChatMessagesPresenceBridge.isQuietPeriodOver(gameTime)) {
+            String fakeName = HorrorChatMessagesPresenceBridge.getFakeName(player);
+            if (fakeName != null) {
+               sendWhisperMessage(player, fakeName, player.getRandom());
+               window.sent = true;
+               HorrorChatMessagesPresenceBridge.reportEvent(gameTime);
             }
          }
       }
@@ -275,7 +261,12 @@ public final class HorrorChatMessagesEvents {
    private static int randomWhisperDelayTicks(RandomSource random) {
       int min = (Integer)HorrorChatMessagesConfig.WHISPER_MIN_DELAY_TICKS.get();
       int max = Math.max(min, (Integer)HorrorChatMessagesConfig.WHISPER_MAX_DELAY_TICKS.get());
-      return min + random.nextInt(max - min + 1);
+      return randomInclusive(random, min, max);
+   }
+
+   private static int randomInclusive(RandomSource random, int min, int max) {
+      long range = (long)max - min + 1L;
+      return min + (int)Math.floorMod(random.nextLong(), range);
    }
 
    private static void sendWhisperMessage(ServerPlayer target, String fakeName, RandomSource random) {
@@ -287,13 +278,43 @@ public final class HorrorChatMessagesEvents {
       target.sendSystemMessage(message);
    }
 
+   /**
+    * A normal horror-chat line remains an unattributed system message when no shared presence
+    * exists. While Phantom Join's presence is active, the same line is formatted as ordinary
+    * player chat from that exact identity. This keeps the join, later chat and delayed whisper
+    * narratively tied to one name instead of inventing an unrelated sender.
+    */
+   private static Component withActivePresenceSender(ServerPlayer player, Component line) {
+      if (HAUNTEDCORE_LOADED && HorrorChatMessagesPresenceBridge.isPresent(player)) {
+         String fakeName = HorrorChatMessagesPresenceBridge.getFakeName(player);
+         if (fakeName != null) {
+            return Component.translatable("chat.type.text", Component.literal(fakeName), line);
+         }
+      }
+
+      return line;
+   }
+
    private static void sendPlayerMessage(ServerPlayer player, RandomSource random) {
       EnumSet<HorrorChatMessagesCategory> matched = HorrorChatMessagesSituations.matchingCategories(
          player.serverLevel(), player, player.serverLevel().getGameTime()
       );
       String line = HorrorChatMessagesLines.selectLine(random, matched);
       String name = HorrorChatMessagesConfig.USE_PLAYER_NAME.get() ? player.getGameProfile().getName() : null;
-      Component message = HorrorChatMessagesLines.resolve(line, name);
+      Component message = withActivePresenceSender(player, HorrorChatMessagesLines.resolve(line, name));
       player.sendSystemMessage(message);
+   }
+
+   private static final class WhisperWindow {
+      private final long startedGameTime;
+      private final long eligibleGameTime;
+      private final int rolledDelayTicks;
+      private boolean sent;
+
+      private WhisperWindow(long startedGameTime, long eligibleGameTime, int rolledDelayTicks) {
+         this.startedGameTime = startedGameTime;
+         this.eligibleGameTime = eligibleGameTime;
+         this.rolledDelayTicks = rolledDelayTicks;
+      }
    }
 }
